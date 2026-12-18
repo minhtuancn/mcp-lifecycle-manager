@@ -41,10 +41,10 @@ impl Engine {
     }
     pub async fn acquire(self: &Arc<Self>) -> io::Result<Lease> {
         let mut s = self.state.lock().await;
-        if let Some(child) = s.child.as_mut() {
-            if child.try_wait()?.is_some() {
-                s.child = None;
-            }
+        if let Some(child) = s.child.as_mut()
+            && child.try_wait()?.is_some()
+        {
+            s.child = None;
         }
         if s.child.is_none() {
             s.generation += 1;
@@ -63,12 +63,12 @@ impl Engine {
     }
     pub async fn generation(&self) -> io::Result<u64> {
         let mut s = self.state.lock().await;
-        if let Some(child) = s.child.as_mut() {
-            if let Some(status) = child.try_wait()? {
-                tracing::warn!(%status, "backend exited");
-                s.child = None;
-                s.generation += 1;
-            }
+        if let Some(child) = s.child.as_mut()
+            && let Some(status) = child.try_wait()?
+        {
+            tracing::warn!(%status, "backend exited");
+            s.child = None;
+            s.generation += 1;
         }
         Ok(s.generation)
     }

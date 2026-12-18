@@ -44,10 +44,10 @@ async fn forward(
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
     s.sessions.lock().await.retain_generation(generation);
-    if let Some(id) = &session_id {
-        if !s.sessions.lock().await.touch(id) {
-            return Err(StatusCode::NOT_FOUND);
-        }
+    if let Some(id) = &session_id
+        && !s.sessions.lock().await.touch(id)
+    {
+        return Err(StatusCode::NOT_FOUND);
     }
     if session_id.is_none() && !s.sessions.lock().await.has_capacity() {
         return Err(StatusCode::TOO_MANY_REQUESTS);
@@ -94,26 +94,26 @@ async fn forward(
             if let Some(id) = &session_id {
                 s.sessions.lock().await.remove(id);
             }
-        } else if session_id.is_none() {
-            if let Some(id) = response.headers().get("mcp-session-id") {
-                let id = id.to_str().map_err(|_| StatusCode::BAD_GATEWAY)?.to_owned();
-                let session_lease = s
-                    .engine
-                    .acquire()
-                    .await
-                    .map_err(|_| StatusCode::BAD_GATEWAY)?;
-                if session_lease.generation != lease.generation {
-                    return Err(StatusCode::BAD_GATEWAY);
-                }
-                if s.sessions.lock().await.insert(id, session_lease).is_err() {
-                    return Err(StatusCode::TOO_MANY_REQUESTS);
-                }
+        } else if session_id.is_none()
+            && let Some(id) = response.headers().get("mcp-session-id")
+        {
+            let id = id.to_str().map_err(|_| StatusCode::BAD_GATEWAY)?.to_owned();
+            let session_lease = s
+                .engine
+                .acquire()
+                .await
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            if session_lease.generation != lease.generation {
+                return Err(StatusCode::BAD_GATEWAY);
+            }
+            if s.sessions.lock().await.insert(id, session_lease).is_err() {
+                return Err(StatusCode::TOO_MANY_REQUESTS);
             }
         }
-    } else if response.status() == StatusCode::NOT_FOUND {
-        if let Some(id) = &session_id {
-            s.sessions.lock().await.remove(id);
-        }
+    } else if response.status() == StatusCode::NOT_FOUND
+        && let Some(id) = &session_id
+    {
+        s.sessions.lock().await.remove(id);
     }
     let mut builder = Response::builder().status(response.status());
     for name in ["content-type", "mcp-session-id", "cache-control"] {
