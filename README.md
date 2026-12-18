@@ -54,3 +54,7 @@ three sessions and rejected five excess requests with HTTP 429.
 ## Request overload protection
 
 The max_inflight YAML setting defaults to 8 (range 1–256). Excess requests receive HTTP 429 without waiting for a permit. A permit remains held until the response stream ends or is dropped. This limits handler concurrency, not incoming connections or pre-handler request-body buffering.
+
+## Optional cgroup v2 memory guard
+
+Set memory_admission_limit_mib: 320 in a dedicated systemd service with MemoryMax=384M. The guard rejects non-DELETE requests with HTTP 503 at the configured threshold or on read failure. A five-second sampler logs transitions across 256 MiB. Disabled by default. This is aggregate service memory, not per-child memory; The sampler also warns after CPU usage reaches 45% of one core for 60 seconds, and logs recovery. This is warning-only and assumes a 50% one-core service quota.

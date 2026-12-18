@@ -15,6 +15,8 @@ pub struct Config {
     pub session_ttl_secs: u64,
     #[serde(default = "default_max_inflight")]
     pub max_inflight: usize,
+    #[serde(default)]
+    pub memory_admission_limit_mib: Option<u64>,
     pub listen: SocketAddr,
     pub upstream: String,
 }
@@ -37,6 +39,8 @@ impl Config {
             || c.request_timeout_secs == 0
             || c.request_timeout_secs > 3600
             || !(1..=256).contains(&c.max_inflight)
+            || c.memory_admission_limit_mib
+                .is_some_and(|v| !(1..=1048576).contains(&v))
             || c.session_ttl_secs == 0
             || c.session_ttl_secs > 86400
             || !c.listen.ip().is_loopback()

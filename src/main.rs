@@ -1,6 +1,7 @@
 mod config;
 mod lifecycle;
 mod proxy;
+mod resource_guard;
 mod session;
 use std::{path::Path, time::Duration};
 
@@ -24,11 +25,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         3,
         Duration::from_secs(c.session_ttl_secs),
     )));
+    let resource_guard = c
+        .memory_admission_limit_mib
+        .map(|mib| resource_guard::ResourceGuard::discover(mib * 1048576).map(std::sync::Arc::new))
+        .transpose()?;
+    if let Some(guard) = resource_guard.clone() {
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            let mut previous = None;
+            let mut cpu = resource_guard::CpuMonitor::default();
+            loop {
+                interval.tick().await;
+                match guard.cpu_usage_usec() {
+                    Ok(usage) => {
+                        if let Some((percent, high)) = cpu.sample(std::time::Instant::now(), usage)
+                        {
+                            if high {
+                                tracing::warn!(percent, "sustained cgroup CPU usage");
+                            } else {
+                                tracing::info!(percent, "cgroup CPU recovered");
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        cpu = resource_guard::CpuMonitor::default();
+                    }
+                }
+                match guard.current() {
+                    Ok(bytes) => {
+                        let high = bytes >= 256 * 1048576;
+                        if previous != Some(high) {
+                            if high {
+                                tracing::warn!(bytes, "cgroup memory warning");
+                            } else if previous == Some(true) {
+                                tracing::info!(bytes, "cgroup memory recovered");
+                            }
+                            previous = Some(high);
+                        }
+                    }
+                    Err(error) => {
+                        if previous.is_some() {
+                            tracing::warn!(%error, "cgroup memory sampling failed");
+                            previous = None;
+                        }
+                    }
+                }
+            }
+        });
+    }
     let app = proxy::router(proxy::Proxy {
         engine: engine.clone(),
         client,
         upstream: c.upstream,
         sessions: sessions.clone(),
+        resource_guard,
         inflight: std::sync::Arc::new(tokio::sync::Semaphore::new(c.max_inflight)),
         admission: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     });

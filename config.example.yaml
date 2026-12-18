@@ -8,3 +8,5 @@ upstream: "http://127.0.0.1:8935/mcp"
 request_timeout_secs: 60
 session_ttl_secs: 300
 max_inflight: 8
+# Optional: enable only in a dedicated cgroup v2 service.
+# memory_admission_limit_mib: 320
