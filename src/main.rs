@@ -36,7 +36,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         loop {
             tick.tick().await;
             match engine.generation().await {
-                Ok(_) => {}
+                Ok(generation) => sessions.lock().await.retain_generation(generation),
                 Err(e) => tracing::error!(error = %e, "backend watchdog failed"),
             }
             sessions.lock().await.expire();

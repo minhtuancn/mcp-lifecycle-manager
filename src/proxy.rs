@@ -72,10 +72,12 @@ async fn forward(
             break;
         }
         if Instant::now() >= deadline {
+            let _ = s.engine.record_timeout(lease.generation).await;
             return Err(StatusCode::GATEWAY_TIMEOUT);
         }
         sleep(Duration::from_millis(100)).await;
     }
+    let watch_response = method == Method::POST;
     let mut req = s.client.request(method, url).body(body);
     for name in [
         "accept",
@@ -88,7 +90,19 @@ async fn forward(
             req = req.header(name, value);
         }
     }
-    let response = req.send().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let response = match req.send().await {
+        Ok(response) => {
+            s.engine.record_response(lease.generation).await;
+            response
+        }
+        Err(error) if error.is_timeout() => {
+            if watch_response {
+                let _ = s.engine.record_timeout(lease.generation).await;
+            }
+            return Err(StatusCode::GATEWAY_TIMEOUT);
+        }
+        Err(_) => return Err(StatusCode::BAD_GATEWAY),
+    };
     if response.status().is_success() {
         if deleting {
             if let Some(id) = &session_id {
@@ -213,5 +227,64 @@ mod tests {
         for i in 0..3 {
             sessions.lock().await.remove(&format!("test-{i}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::*;
+    #[tokio::test]
+    async fn two_http_header_timeouts_recycle_only_managed_backend() {
+        let backend = Router::new().route(
+            "/mcp",
+            any(|| async {
+                sleep(Duration::from_secs(2)).await;
+                "late"
+            }),
+        );
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let backend_task =
+            tokio::spawn(async move { axum::serve(upstream, backend).await.unwrap() });
+        let engine = Engine::new("/bin/sleep".into(), vec!["60".into()], Duration::ZERO);
+        let original = engine.acquire().await.unwrap();
+        let generation = original.generation;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(150))
+            .build()
+            .unwrap();
+        let app = router(Proxy {
+            engine: engine.clone(),
+            client,
+            upstream: format!("http://{upstream_addr}/mcp"),
+            admission: Arc::new(tokio::sync::Mutex::new(())),
+            sessions: Arc::new(tokio::sync::Mutex::new(crate::session::Sessions::new(
+                3,
+                Duration::from_secs(300),
+            ))),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let proxy_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let caller = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        for i in 0..2 {
+            let response = caller.post(&endpoint).body("{}").send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+            if i == 0 {
+                assert_eq!(engine.generation().await.unwrap(), generation);
+            }
+        }
+        assert_ne!(engine.generation().await.unwrap(), generation);
+        let fresh = engine.acquire().await.unwrap();
+        assert_ne!(fresh.generation, generation);
+        proxy_task.abort();
+        backend_task.abort();
+        let _ = proxy_task.await;
+        let _ = backend_task.await;
     }
 }

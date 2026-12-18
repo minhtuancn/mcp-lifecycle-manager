@@ -19,7 +19,7 @@ impl Sessions {
     }
     pub fn retain_generation(&mut self, generation: u64) {
         self.entries
-            .retain(|_, (_, lease)| lease.generation == generation);
+            .retain(|_, (_, lease)| lease.generation >= generation);
     }
     pub fn expire(&mut self) {
         self.entries

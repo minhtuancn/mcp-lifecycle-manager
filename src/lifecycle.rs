@@ -18,6 +18,7 @@ struct State {
     child: Option<Child>,
     active: usize,
     generation: u64,
+    consecutive_timeouts: u32,
     last_used: Instant,
 }
 pub struct Lease {
@@ -35,6 +36,7 @@ impl Engine {
                 child: None,
                 active: 0,
                 generation: 0,
+                consecutive_timeouts: 0,
                 last_used: Instant::now(),
             }),
         })
@@ -48,6 +50,7 @@ impl Engine {
         }
         if s.child.is_none() {
             s.generation += 1;
+            s.consecutive_timeouts = 0;
             s.child = Some(
                 Command::new(&self.program)
                     .args(&self.args)
@@ -71,6 +74,36 @@ impl Engine {
             s.generation += 1;
         }
         Ok(s.generation)
+    }
+    // An old request cannot stop a replacement backend.
+    pub async fn record_timeout(&self, generation: u64) -> io::Result<bool> {
+        let mut s = self.state.lock().await;
+        if generation != s.generation || s.child.is_none() {
+            return Ok(false);
+        }
+        s.consecutive_timeouts = s.consecutive_timeouts.saturating_add(1);
+        if s.consecutive_timeouts < 2 {
+            return Ok(false);
+        }
+        if let Some(child) = s.child.as_mut()
+            && child.try_wait()?.is_none()
+        {
+            child.kill().await?;
+        }
+        s.child = None;
+        s.generation += 1;
+        s.consecutive_timeouts = 0;
+        tracing::warn!(
+            generation,
+            "backend stopped after consecutive response timeouts"
+        );
+        Ok(true)
+    }
+    pub async fn record_response(&self, generation: u64) {
+        let mut s = self.state.lock().await;
+        if generation == s.generation {
+            s.consecutive_timeouts = 0;
+        }
     }
     pub async fn reap_idle(&self) -> io::Result<bool> {
         let mut s = self.state.lock().await;
@@ -101,6 +134,20 @@ impl Drop for Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn watchdog_requires_two_timeouts_and_rejects_stale_generation() {
+        let engine = Engine::new("/bin/sleep".into(), vec!["60".into()], Duration::ZERO);
+        let lease = engine.acquire().await.unwrap();
+        let generation = lease.generation;
+        assert!(!engine.record_timeout(generation).await.unwrap());
+        engine.record_response(generation).await;
+        assert!(!engine.record_timeout(generation).await.unwrap());
+        assert!(engine.record_timeout(generation).await.unwrap());
+        let fresh = engine.acquire().await.unwrap();
+        assert_ne!(generation, fresh.generation);
+        assert!(!engine.record_timeout(generation).await.unwrap());
+        assert!(!engine.record_timeout(fresh.generation).await.unwrap());
+    }
     #[tokio::test]
     async fn crash_invalidates_generation() {
         let engine = Engine::new("/bin/sleep".into(), vec!["60".into()], Duration::ZERO);
