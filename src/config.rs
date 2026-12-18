@@ -17,6 +17,10 @@ pub struct Config {
     pub max_inflight: usize,
     #[serde(default)]
     pub memory_admission_limit_mib: Option<u64>,
+    #[serde(default = "default_startup_timeout")]
+    pub startup_timeout_secs: u64,
+    #[serde(default = "default_stop_grace")]
+    pub stop_grace_secs: u64,
     pub listen: SocketAddr,
     pub upstream: String,
 }
@@ -28,6 +32,12 @@ fn default_max_inflight() -> usize {
 }
 fn default_session_ttl() -> u64 {
     300
+}
+fn default_startup_timeout() -> u64 {
+    15
+}
+fn default_stop_grace() -> u64 {
+    5
 }
 impl Config {
     pub fn load(path: &Path) -> Result<Self, Box<dyn Error>> {
@@ -41,6 +51,8 @@ impl Config {
             || !(1..=256).contains(&c.max_inflight)
             || c.memory_admission_limit_mib
                 .is_some_and(|v| !(1..=1048576).contains(&v))
+            || !(1..=600).contains(&c.startup_timeout_secs)
+            || !(1..=60).contains(&c.stop_grace_secs)
             || c.session_ttl_secs == 0
             || c.session_ttl_secs > 86400
             || !c.listen.ip().is_loopback()
@@ -65,13 +77,22 @@ mod tests {
         let legacy = include_str!("../config.example.yaml")
             .lines()
             .filter(|line| {
-                !line.starts_with("request_timeout_secs:") && !line.starts_with("session_ttl_secs:")
+                ![
+                    "request_timeout_secs:",
+                    "session_ttl_secs:",
+                    "startup_timeout_secs:",
+                    "stop_grace_secs:",
+                ]
+                .iter()
+                .any(|key| line.starts_with(key))
             })
             .collect::<Vec<_>>()
             .join("\n");
         let c: Config = serde_yaml::from_str(&legacy).unwrap();
         assert_eq!(c.request_timeout_secs, 60);
         assert_eq!(c.session_ttl_secs, 300);
+        assert_eq!(c.startup_timeout_secs, 15);
+        assert_eq!(c.stop_grace_secs, 5);
     }
     #[test]
     fn explicit_timeouts_are_supported() {

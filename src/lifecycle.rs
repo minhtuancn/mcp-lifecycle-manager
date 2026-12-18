@@ -12,10 +12,17 @@ pub struct Engine {
     program: String,
     args: Vec<String>,
     idle: Duration,
+    stop_grace: Duration,
     state: Mutex<State>,
 }
+/// A backend runs as the leader of its own process group, so helpers it
+/// spawns (npx, shells, browsers) are stopped together with it.
+struct Backend {
+    child: Child,
+    pgid: i32,
+}
 struct State {
-    child: Option<Child>,
+    child: Option<Backend>,
     active: usize,
     generation: u64,
     consecutive_timeouts: u32,
@@ -27,11 +34,21 @@ pub struct Lease {
 }
 
 impl Engine {
+    #[cfg(test)]
     pub fn new(program: String, args: Vec<String>, idle: Duration) -> Arc<Self> {
+        Self::with_stop_grace(program, args, idle, Duration::from_secs(5))
+    }
+    pub fn with_stop_grace(
+        program: String,
+        args: Vec<String>,
+        idle: Duration,
+        stop_grace: Duration,
+    ) -> Arc<Self> {
         Arc::new(Self {
             program,
             args,
             idle,
+            stop_grace,
             state: Mutex::new(State {
                 child: None,
                 active: 0,
@@ -43,20 +60,27 @@ impl Engine {
     }
     pub async fn acquire(self: &Arc<Self>) -> io::Result<Lease> {
         let mut s = self.state.lock().await;
-        if let Some(child) = s.child.as_mut()
-            && child.try_wait()?.is_some()
+        if let Some(backend) = s.child.as_mut()
+            && let Some(status) = backend.child.try_wait()?
         {
+            tracing::warn!(%status, "backend exited");
+            signal_group(backend.pgid, libc::SIGKILL);
             s.child = None;
         }
         if s.child.is_none() {
             s.generation += 1;
             s.consecutive_timeouts = 0;
-            s.child = Some(
-                Command::new(&self.program)
-                    .args(&self.args)
-                    .kill_on_drop(true)
-                    .spawn()?,
-            );
+            let child = Command::new(&self.program)
+                .args(&self.args)
+                .process_group(0)
+                .kill_on_drop(true)
+                .spawn()?;
+            let pgid = child
+                .id()
+                .and_then(|pid| i32::try_from(pid).ok())
+                .ok_or_else(|| io::Error::other("backend has no process id"))?;
+            tracing::info!(pgid, generation = s.generation, "backend started");
+            s.child = Some(Backend { child, pgid });
         }
         s.active += 1;
         Ok(Lease {
@@ -66,10 +90,12 @@ impl Engine {
     }
     pub async fn generation(&self) -> io::Result<u64> {
         let mut s = self.state.lock().await;
-        if let Some(child) = s.child.as_mut()
-            && let Some(status) = child.try_wait()?
+        if let Some(backend) = s.child.as_mut()
+            && let Some(status) = backend.child.try_wait()?
         {
             tracing::warn!(%status, "backend exited");
+            // The leader is gone; remove helpers left in its group.
+            signal_group(backend.pgid, libc::SIGKILL);
             s.child = None;
             s.generation += 1;
         }
@@ -85,12 +111,9 @@ impl Engine {
         if s.consecutive_timeouts < 2 {
             return Ok(false);
         }
-        if let Some(child) = s.child.as_mut()
-            && child.try_wait()?.is_none()
-        {
-            child.kill().await?;
+        if let Some(mut backend) = s.child.take() {
+            stop_backend(&mut backend, self.stop_grace).await?;
         }
-        s.child = None;
         s.generation += 1;
         s.consecutive_timeouts = 0;
         tracing::warn!(
@@ -108,24 +131,59 @@ impl Engine {
     #[cfg(test)]
     pub(crate) async fn kill_child_for_test(&self) {
         let mut s = self.state.lock().await;
-        if let Some(child) = s.child.as_mut() {
-            child.kill().await.unwrap();
+        if let Some(backend) = s.child.as_mut() {
+            backend.child.kill().await.unwrap();
         }
+    }
+    /// Stop the backend, for example when the manager itself shuts down.
+    pub async fn shutdown(&self) -> io::Result<bool> {
+        let mut s = self.state.lock().await;
+        let Some(mut backend) = s.child.take() else {
+            return Ok(false);
+        };
+        s.generation += 1;
+        stop_backend(&mut backend, self.stop_grace).await?;
+        Ok(true)
     }
     pub async fn reap_idle(&self) -> io::Result<bool> {
         let mut s = self.state.lock().await;
         if s.active != 0 || s.last_used.elapsed() < self.idle {
             return Ok(false);
         }
-        if let Some(child) = s.child.as_mut() {
-            if child.try_wait()?.is_none() {
-                child.kill().await?;
-            }
-            s.child = None;
+        if let Some(mut backend) = s.child.take() {
+            stop_backend(&mut backend, self.stop_grace).await?;
             return Ok(true);
         }
         Ok(false)
     }
+}
+
+fn signal_group(pgid: i32, signal: i32) {
+    // SAFETY: kill(2) has no memory-safety preconditions. A negative pid
+    // addresses only the backend's own process group; ESRCH means it is empty.
+    unsafe {
+        libc::kill(-pgid, signal);
+    }
+}
+
+/// SIGTERM the whole group, wait up to `grace` for the leader, then SIGKILL
+/// whatever is left in the group.
+async fn stop_backend(backend: &mut Backend, grace: Duration) -> io::Result<()> {
+    if backend.child.try_wait()?.is_none() {
+        signal_group(backend.pgid, libc::SIGTERM);
+        if tokio::time::timeout(grace, backend.child.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!(pgid = backend.pgid, "backend ignored SIGTERM; killing");
+            signal_group(backend.pgid, libc::SIGKILL);
+            // Also address the leader directly in case the group is gone.
+            let _ = backend.child.start_kill();
+            backend.child.wait().await?;
+        }
+    }
+    signal_group(backend.pgid, libc::SIGKILL);
+    Ok(())
 }
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -180,7 +238,7 @@ mod tests {
         );
         {
             let mut state = engine.state.lock().await;
-            state.child.as_mut().unwrap().kill().await.unwrap();
+            state.child.as_mut().unwrap().child.kill().await.unwrap();
         }
         let current = engine.generation().await.unwrap();
         assert_ne!(old, current);

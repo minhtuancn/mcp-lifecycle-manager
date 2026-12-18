@@ -11,6 +11,19 @@ cargo test --locked
 cargo build --release --locked
 ```
 
+`cargo test` includes end-to-end tests (`tests/integration.rs`) that run the
+real binary in front of a small MCP Streamable HTTP server written with the
+Python standard library (`tests/fixtures/mcp_fixture.py`, needs `/usr/bin/python3`).
+They cover lazy start and readiness, SSE streaming, backend exit, idle shutdown,
+session expiry, the timeout watchdog and SIGTERM shutdown, including cleanup of
+helper processes the backend spawns.
+
+An opt-in test runs the same flow against a real Lightpanda MCP server:
+
+```sh
+LCM_LIGHTPANDA=/path/to/lightpanda cargo test --test real_backend -- --ignored
+```
+
 The example configuration uses a placeholder process, not a working MCP backend. Bind only to loopback. Do not expose this unauthenticated proxy to the internet.
 
 ## Roadmap
@@ -28,6 +41,18 @@ After two consecutive timeouts, it stops the owned child process and
 invalidates its generation; the next eligible request can start a new child.
 Old-generation requests cannot stop a newer child. The proxy returns HTTP 504
 for a timeout and does not automatically replay tool calls.
+
+The backend is started as the leader of its own process group. Stopping it
+(idle, watchdog or manager shutdown) sends SIGTERM to the whole group, waits
+`stop_grace_secs` (default 5), then sends SIGKILL to anything left. When the
+backend exits on its own, helpers left in its group are killed too. This
+covers launchers such as `npx` that start the real server as a grandchild.
+A helper that moves itself to another process group or session escapes this;
+the systemd unit's `KillMode=control-group` is the backstop. After a start,
+the proxy waits up to `startup_timeout_secs` (default 15) for the backend port.
+
+On SIGTERM or Ctrl-C the manager stops accepting requests, gives open streams
+up to 10 seconds, then stops the backend group and exits.
 
 This is not a proactive CPU or liveness probe: it does not detect a hang in the
 absence of requests, and does not interpret an idle SSE response body as a
