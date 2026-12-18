@@ -15,6 +15,7 @@ pub struct Proxy {
     pub engine: Arc<Engine>,
     pub client: reqwest::Client,
     pub upstream: String,
+    pub admission: Arc<tokio::sync::Mutex<()>>,
     pub sessions: Arc<tokio::sync::Mutex<crate::session::Sessions>>,
 }
 pub fn router(state: Proxy) -> Router {
@@ -31,6 +32,12 @@ async fn forward(
         .map(|v| v.to_str().map(str::to_owned))
         .transpose()
         .map_err(|_| StatusCode::BAD_REQUEST)?;
+    // Serialize sessionless requests through upstream registration.
+    let _admission = if session_id.is_none() {
+        Some(s.admission.lock().await)
+    } else {
+        None
+    };
     let generation = s
         .engine
         .generation()
@@ -41,6 +48,9 @@ async fn forward(
         if !s.sessions.lock().await.touch(id) {
             return Err(StatusCode::NOT_FOUND);
         }
+    }
+    if session_id.is_none() && !s.sessions.lock().await.has_capacity() {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
     }
     let deleting = method == Method::DELETE;
     let lease = s

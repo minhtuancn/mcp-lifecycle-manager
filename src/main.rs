@@ -29,6 +29,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         client,
         upstream: c.upstream,
         sessions: sessions.clone(),
+        admission: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     });
     let sweep = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(c.sweep_interval_secs));

@@ -25,6 +25,10 @@ impl Sessions {
         self.entries
             .retain(|_, (last, _)| last.elapsed() < self.ttl);
     }
+    pub fn has_capacity(&mut self) -> bool {
+        self.expire();
+        self.entries.len() < self.limit
+    }
     pub fn insert(&mut self, id: String, lease: Lease) -> Result<(), Lease> {
         self.expire();
         if self.entries.contains_key(&id) || self.entries.len() >= self.limit {
@@ -56,9 +60,11 @@ mod tests {
         let mut s = Sessions::new(1, Duration::from_secs(300));
         assert!(s.insert("a".into(), e.acquire().await.unwrap()).is_ok());
         assert!(s.insert("b".into(), e.acquire().await.unwrap()).is_err());
+        assert!(!s.has_capacity());
         assert!(s.touch("a"));
         assert!(!s.touch("b"));
         s.remove("a");
+        assert!(s.has_capacity());
         assert!(s.insert("b".into(), e.acquire().await.unwrap()).is_ok());
     }
     #[tokio::test]
