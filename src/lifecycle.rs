@@ -21,6 +21,7 @@ struct State {
     last_used: Instant,
 }
 pub struct Lease {
+    pub generation: u64,
     engine: Arc<Engine>,
 }
 
@@ -57,6 +58,7 @@ impl Engine {
         s.active += 1;
         Ok(Lease {
             engine: self.clone(),
+            generation: s.generation,
         })
     }
     pub async fn generation(&self) -> io::Result<u64> {

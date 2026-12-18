@@ -31,6 +31,12 @@ async fn forward(
         .map(|v| v.to_str().map(str::to_owned))
         .transpose()
         .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let generation = s
+        .engine
+        .generation()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    s.sessions.lock().await.retain_generation(generation);
     if let Some(id) = &session_id {
         if !s.sessions.lock().await.touch(id) {
             return Err(StatusCode::NOT_FOUND);
@@ -42,6 +48,9 @@ async fn forward(
         .acquire()
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if session_id.is_some() && lease.generation != generation {
+        return Err(StatusCode::NOT_FOUND);
+    }
     let url = reqwest::Url::parse(&s.upstream).map_err(|_| StatusCode::BAD_GATEWAY)?;
     let port = url.port_or_known_default().ok_or(StatusCode::BAD_GATEWAY)?;
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -83,6 +92,9 @@ async fn forward(
                     .acquire()
                     .await
                     .map_err(|_| StatusCode::BAD_GATEWAY)?;
+                if session_lease.generation != lease.generation {
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
                 if s.sessions.lock().await.insert(id, session_lease).is_err() {
                     return Err(StatusCode::TOO_MANY_REQUESTS);
                 }

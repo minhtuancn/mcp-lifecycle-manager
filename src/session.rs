@@ -17,8 +17,9 @@ impl Sessions {
             ttl,
         }
     }
-    pub fn clear(&mut self) {
-        self.entries.clear();
+    pub fn retain_generation(&mut self, generation: u64) {
+        self.entries
+            .retain(|_, (_, lease)| lease.generation == generation);
     }
     pub fn expire(&mut self) {
         self.entries
