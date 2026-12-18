@@ -5,7 +5,7 @@ use axum::{
     extract::State,
     http::{HeaderMap, Method, StatusCode},
     response::Response,
-    routing::any,
+    routing::{any, get},
 };
 use std::{sync::Arc, time::Duration};
 use tokio::time::{Instant, sleep};
@@ -20,11 +20,58 @@ pub struct Proxy {
     pub inflight: Arc<tokio::sync::Semaphore>,
     pub admission: Arc<tokio::sync::Mutex<()>>,
     pub sessions: Arc<tokio::sync::Mutex<crate::session::Sessions>>,
+    pub inflight_limit: usize,
+    pub responses: Arc<crate::metrics::Responses>,
 }
 pub fn router(state: Proxy) -> Router {
-    Router::new().route("/mcp", any(forward)).with_state(state)
+    Router::new()
+        .route("/mcp", any(forward))
+        .route("/healthz", get(|| async { "ok\n" }))
+        .route("/metrics", get(metrics))
+        .with_state(state)
 }
+
+/// Prometheus metrics. Never starts the backend and bypasses admission.
+async fn metrics(State(s): State<Proxy>) -> Response {
+    let running_generation = s.engine.status().await;
+    let sessions = s.sessions.lock().await.count();
+    let memory = s
+        .resource_guard
+        .as_ref()
+        .map(|guard| (guard.current(), guard.limit()));
+    let body = crate::metrics::render(&crate::metrics::Snapshot {
+        backend: &s.engine.stats,
+        running_generation,
+        sessions,
+        inflight: s
+            .inflight_limit
+            .saturating_sub(s.inflight.available_permits()),
+        inflight_limit: s.inflight_limit,
+        responses: &s.responses,
+        memory,
+    });
+    Response::builder()
+        .header("content-type", "text/plain; version=0.0.4")
+        .body(Body::from(body))
+        .unwrap_or_default()
+}
+
 async fn forward(
+    state: State<Proxy>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, StatusCode> {
+    let responses = state.responses.clone();
+    let result = forward_inner(state, method, headers, body).await;
+    responses.record(match &result {
+        Ok(response) => response.status().as_u16(),
+        Err(status) => status.as_u16(),
+    });
+    result
+}
+
+async fn forward_inner(
     State(s): State<Proxy>,
     method: Method,
     headers: HeaderMap,
@@ -232,6 +279,8 @@ mod tests {
             client: client.clone(),
             upstream: format!("http://{addr}/mcp"),
             startup_timeout: Duration::from_secs(15),
+            inflight_limit: 8,
+            responses: Default::default(),
             resource_guard: None,
             inflight: inflight.clone(),
             admission: Arc::new(Mutex::new(())),
@@ -299,6 +348,8 @@ mod tests {
             client: client.clone(),
             upstream: format!("http://{upstream_addr}/mcp"),
             startup_timeout: Duration::from_secs(15),
+            inflight_limit: 8,
+            responses: Default::default(),
             resource_guard: None,
             inflight: Arc::new(tokio::sync::Semaphore::new(8)),
             admission: Arc::new(Mutex::new(())),
@@ -402,6 +453,8 @@ mod tests {
             client: client.clone(),
             upstream: format!("http://{upstream_addr}/mcp"),
             startup_timeout: Duration::from_secs(15),
+            inflight_limit: 8,
+            responses: Default::default(),
             resource_guard: None,
             inflight: Arc::new(tokio::sync::Semaphore::new(8)),
             admission: Arc::new(Mutex::new(())),
@@ -477,6 +530,8 @@ mod crash_tests {
             client: client.clone(),
             upstream: format!("http://{upstream_addr}/mcp"),
             startup_timeout: Duration::from_secs(15),
+            inflight_limit: 8,
+            responses: Default::default(),
             resource_guard: None,
             inflight: Arc::new(tokio::sync::Semaphore::new(8)),
             admission: Arc::new(tokio::sync::Mutex::new(())),
@@ -565,6 +620,8 @@ mod watchdog_tests {
             client,
             upstream: format!("http://{upstream_addr}/mcp"),
             startup_timeout: Duration::from_secs(15),
+            inflight_limit: 8,
+            responses: Default::default(),
             resource_guard: None,
             inflight: Arc::new(tokio::sync::Semaphore::new(8)),
             admission: Arc::new(tokio::sync::Mutex::new(())),

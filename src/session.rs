@@ -51,6 +51,9 @@ impl Sessions {
             None
         }
     }
+    pub fn count(&self) -> usize {
+        self.entries.len()
+    }
     pub fn remove(&mut self, id: &str) {
         self.entries.remove(id);
     }

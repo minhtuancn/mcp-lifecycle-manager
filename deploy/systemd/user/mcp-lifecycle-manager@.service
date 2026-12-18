@@ -1,0 +1,28 @@
+# User service template. One instance per backend: the instance name selects
+# the config file, e.g. mcp-lifecycle-manager@lightpanda.service reads
+# ~/.config/mcp-lifecycle-manager/lightpanda.yaml.
+# Install with deploy/install-user.sh; see docs/deployment.md.
+[Unit]
+Description=MCP Lifecycle Manager (%i)
+Documentation=https://github.com/minhtuancn/mcp-lifecycle-manager/blob/main/docs/deployment.md
+After=network.target
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/mcp-lifecycle-manager %E/mcp-lifecycle-manager/%i.yaml
+Restart=on-failure
+RestartSec=5s
+# Resource bounds cover the manager and every backend process together.
+# They need the cpu, memory and pids controllers delegated to the user manager.
+CPUQuota=50%
+MemoryMax=384M
+MemorySwapMax=0
+TasksMax=64
+# The manager stops its backend group itself; systemd then removes any
+# process left in the unit's cgroup.
+KillMode=control-group
+TimeoutStopSec=30s
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

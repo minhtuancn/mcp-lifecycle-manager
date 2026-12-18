@@ -165,8 +165,7 @@ async fn sigterm_stops_manager_and_backend() {
     let sid = h.initialize().await;
     let (pid, helper) = h.pids(&sid).await;
     let started = Instant::now();
-    let status = h.terminate();
-    assert!(status.success(), "{status:?}");
+    assert!(h.terminate(), "manager did not exit cleanly");
     assert!(started.elapsed() < Duration::from_secs(10));
     assert!(
         until(Duration::from_secs(3), || !alive(pid)
@@ -174,4 +173,54 @@ async fn sigterm_stops_manager_and_backend() {
         .await
     );
     assert!(!listening(h.backend_port));
+}
+
+fn sample(metrics: &str, name: &str) -> Option<u64> {
+    metrics
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{name} ")))
+        .and_then(|v| v.trim().parse().ok())
+}
+
+#[tokio::test]
+async fn health_and_metrics_do_not_start_the_backend() {
+    let h = Harness::start(Options::default()).await;
+    let base = h.endpoint.trim_end_matches("/mcp").to_owned();
+    let health = h
+        .client
+        .get(format!("{base}/healthz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), 200);
+    let scrape = || async {
+        let response = h
+            .client
+            .get(format!("{base}/metrics"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        response.text().await.unwrap()
+    };
+    let before = scrape().await;
+    assert!(!listening(h.backend_port), "scraping started the backend");
+    assert_eq!(sample(&before, "mcp_lcm_backend_running"), Some(0));
+    assert_eq!(sample(&before, "mcp_lcm_backend_starts_total"), Some(0));
+    let sid = h.initialize().await;
+    assert_eq!(h.call(&sid, "echo").await.0, 200);
+    assert_eq!(h.call("unknown-session", "echo").await.0, 404);
+    let after = scrape().await;
+    assert_eq!(sample(&after, "mcp_lcm_backend_running"), Some(1));
+    assert_eq!(sample(&after, "mcp_lcm_backend_starts_total"), Some(1));
+    assert_eq!(sample(&after, "mcp_lcm_sessions_active"), Some(1));
+    assert_eq!(
+        sample(&after, "mcp_lcm_responses_total{code=\"200\"}"),
+        Some(2)
+    );
+    assert_eq!(
+        sample(&after, "mcp_lcm_responses_total{code=\"404\"}"),
+        Some(1)
+    );
+    assert_eq!(sample(&after, "mcp_lcm_inflight_limit"), Some(8));
 }

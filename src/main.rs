@@ -1,5 +1,6 @@
 mod config;
 mod lifecycle;
+mod metrics;
 mod proxy;
 mod resource_guard;
 mod session;
@@ -85,6 +86,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         sessions: sessions.clone(),
         resource_guard,
         inflight: std::sync::Arc::new(tokio::sync::Semaphore::new(c.max_inflight)),
+        inflight_limit: c.max_inflight,
+        responses: Default::default(),
         admission: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     });
     let shutdown_engine = engine.clone();

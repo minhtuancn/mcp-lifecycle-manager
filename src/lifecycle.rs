@@ -1,3 +1,4 @@
+use crate::metrics::BackendStats;
 use std::{
     io,
     sync::Arc,
@@ -13,6 +14,7 @@ pub struct Engine {
     args: Vec<String>,
     idle: Duration,
     stop_grace: Duration,
+    pub stats: BackendStats,
     state: Mutex<State>,
 }
 /// A backend runs as the leader of its own process group, so helpers it
@@ -57,6 +59,7 @@ impl Engine {
             args,
             idle,
             stop_grace,
+            stats: BackendStats::default(),
             state: Mutex::new(State {
                 child: None,
                 active: 0,
@@ -72,6 +75,7 @@ impl Engine {
             && let Some(status) = backend.child.try_wait()?
         {
             tracing::warn!(%status, "backend exited");
+            BackendStats::add(&self.stats.exits);
             signal_group(backend.pgid, libc::SIGKILL);
             s.child = None;
         }
@@ -88,6 +92,7 @@ impl Engine {
                 .and_then(|pid| i32::try_from(pid).ok())
                 .ok_or_else(|| io::Error::other("backend has no process id"))?;
             tracing::info!(pgid, generation = s.generation, "backend started");
+            BackendStats::add(&self.stats.starts);
             s.child = Some(Backend { child, pgid });
         }
         s.active += 1;
@@ -102,6 +107,7 @@ impl Engine {
             && let Some(status) = backend.child.try_wait()?
         {
             tracing::warn!(%status, "backend exited");
+            BackendStats::add(&self.stats.exits);
             // The leader is gone; remove helpers left in its group.
             signal_group(backend.pgid, libc::SIGKILL);
             s.child = None;
@@ -120,6 +126,7 @@ impl Engine {
             return Ok(false);
         }
         if let Some(mut backend) = s.child.take() {
+            BackendStats::add(&self.stats.watchdog_stops);
             stop_backend(&mut backend, self.stop_grace).await?;
         }
         s.generation += 1;
@@ -143,6 +150,14 @@ impl Engine {
             backend.child.kill().await.unwrap();
         }
     }
+    /// Whether a backend runs and its generation, or None if the engine stays
+    /// busy (for example while a backend is stopping).
+    pub async fn status(&self) -> Option<(bool, u64)> {
+        let s = tokio::time::timeout(Duration::from_millis(500), self.state.lock())
+            .await
+            .ok()?;
+        Some((s.child.is_some(), s.generation))
+    }
     /// Stop the backend, for example when the manager itself shuts down.
     pub async fn shutdown(&self) -> io::Result<bool> {
         let mut s = self.state.lock().await;
@@ -150,6 +165,7 @@ impl Engine {
             return Ok(false);
         };
         s.generation += 1;
+        BackendStats::add(&self.stats.shutdown_stops);
         stop_backend(&mut backend, self.stop_grace).await?;
         Ok(true)
     }
@@ -159,6 +175,7 @@ impl Engine {
             return Ok(false);
         }
         if let Some(mut backend) = s.child.take() {
+            BackendStats::add(&self.stats.idle_stops);
             stop_backend(&mut backend, self.stop_grace).await?;
             return Ok(true);
         }
