@@ -18,11 +18,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(c.request_timeout_secs))
         .build()?;
     let sessions = std::sync::Arc::new(tokio::sync::Mutex::new(session::Sessions::new(
         3,
-        Duration::from_secs(300),
+        Duration::from_secs(c.session_ttl_secs),
     )));
     let app = proxy::router(proxy::Proxy {
         engine: engine.clone(),
