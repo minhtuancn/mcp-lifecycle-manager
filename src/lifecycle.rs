@@ -154,7 +154,11 @@ mod tests {
         let lease = engine.acquire().await.unwrap();
         let old = lease.generation;
         let mut sessions = crate::session::Sessions::new(3, Duration::from_secs(300));
-        assert!(sessions.insert("old".into(), lease).is_ok());
+        assert!(
+            sessions
+                .insert("old".into(), "backend-old".into(), lease)
+                .is_ok()
+        );
         {
             let mut state = engine.state.lock().await;
             state.child.as_mut().unwrap().kill().await.unwrap();
@@ -162,7 +166,7 @@ mod tests {
         let current = engine.generation().await.unwrap();
         assert_ne!(old, current);
         sessions.retain_generation(current);
-        assert!(!sessions.touch("old"));
+        assert!(sessions.touch("old").is_none());
         let fresh = engine.acquire().await.unwrap();
         assert_ne!(fresh.generation, old);
     }

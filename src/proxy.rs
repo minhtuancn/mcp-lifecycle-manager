@@ -44,11 +44,16 @@ async fn forward(
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
     s.sessions.lock().await.retain_generation(generation);
-    if let Some(id) = &session_id
-        && !s.sessions.lock().await.touch(id)
-    {
-        return Err(StatusCode::NOT_FOUND);
-    }
+    let backend_session_id = match &session_id {
+        Some(id) => Some(
+            s.sessions
+                .lock()
+                .await
+                .touch(id)
+                .ok_or(StatusCode::NOT_FOUND)?,
+        ),
+        None => None,
+    };
     if session_id.is_none() && !s.sessions.lock().await.has_capacity() {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
@@ -82,13 +87,15 @@ async fn forward(
     for name in [
         "accept",
         "content-type",
-        "mcp-session-id",
         "mcp-protocol-version",
         "last-event-id",
     ] {
         if let Some(value) = headers.get(name) {
             req = req.header(name, value);
         }
+    }
+    if let Some(id) = backend_session_id {
+        req = req.header("mcp-session-id", id);
     }
     let response = match req.send().await {
         Ok(response) => {
@@ -103,6 +110,7 @@ async fn forward(
         }
         Err(_) => return Err(StatusCode::BAD_GATEWAY),
     };
+    let mut downstream_session_id = session_id.clone();
     if response.status().is_success() {
         if deleting {
             if let Some(id) = &session_id {
@@ -120,9 +128,16 @@ async fn forward(
             if session_lease.generation != lease.generation {
                 return Err(StatusCode::BAD_GATEWAY);
             }
-            if s.sessions.lock().await.insert(id, session_lease).is_err() {
+            let alias = new_session_id()?;
+            if s.sessions
+                .lock()
+                .await
+                .insert(alias.clone(), id, session_lease)
+                .is_err()
+            {
                 return Err(StatusCode::TOO_MANY_REQUESTS);
             }
+            downstream_session_id = Some(alias);
         }
     } else if response.status() == StatusCode::NOT_FOUND
         && let Some(id) = &session_id
@@ -130,10 +145,15 @@ async fn forward(
         s.sessions.lock().await.remove(id);
     }
     let mut builder = Response::builder().status(response.status());
-    for name in ["content-type", "mcp-session-id", "cache-control"] {
+    for name in ["content-type", "cache-control"] {
         if let Some(value) = response.headers().get(name) {
             builder = builder.header(name, value);
         }
+    }
+    if response.headers().contains_key("mcp-session-id")
+        && let Some(id) = downstream_session_id
+    {
+        builder = builder.header("mcp-session-id", id);
     }
     // Hold the lease until the downstream body is consumed or dropped.
     let stream = futures_util::stream::unfold(Some((response, lease)), |state| async move {
@@ -149,11 +169,109 @@ async fn forward(
         .map_err(|_| StatusCode::BAD_GATEWAY)
 }
 
+fn new_session_id() -> Result<String, StatusCode> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Mutex;
+
+    #[tokio::test]
+    async fn reused_backend_id_never_revives_old_client_session() {
+        let backend = Router::new().route(
+            "/mcp",
+            any(|headers: HeaderMap| async move {
+                let body = headers
+                    .get("mcp-session-id")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("init")
+                    .to_owned();
+                Response::builder()
+                    .header("mcp-session-id", "reused")
+                    .body(Body::from(body))
+                    .unwrap()
+            }),
+        );
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let backend_task =
+            tokio::spawn(async move { axum::serve(upstream, backend).await.unwrap() });
+        let engine = Engine::new("/bin/sleep".into(), vec!["60".into()], Duration::ZERO);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let app = router(Proxy {
+            engine: engine.clone(),
+            client: client.clone(),
+            upstream: format!("http://{upstream_addr}/mcp"),
+            admission: Arc::new(Mutex::new(())),
+            sessions: Arc::new(Mutex::new(crate::session::Sessions::new(
+                3,
+                Duration::from_secs(300),
+            ))),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let proxy_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let first = client.post(&endpoint).send().await.unwrap();
+        let old = first.headers()["mcp-session-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(old, "reused");
+        assert_eq!(first.text().await.unwrap(), "init");
+        let live = client
+            .post(&endpoint)
+            .header("mcp-session-id", &old)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(live.headers()["mcp-session-id"], old.as_str());
+        assert_eq!(live.text().await.unwrap(), "reused");
+        let deleted = client
+            .delete(&endpoint)
+            .header("mcp-session-id", &old)
+            .send()
+            .await
+            .unwrap();
+        assert!(deleted.status().is_success());
+        let _ = deleted.bytes().await.unwrap();
+        let fresh = client.post(&endpoint).send().await.unwrap();
+        let new = fresh.headers()["mcp-session-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(old, new);
+        let _ = fresh.bytes().await.unwrap();
+        assert_eq!(
+            client
+                .post(&endpoint)
+                .header("mcp-session-id", &old)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let fresh_call = client
+            .post(&endpoint)
+            .header("mcp-session-id", &new)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fresh_call.text().await.unwrap(), "reused");
+        proxy_task.abort();
+        backend_task.abort();
+        let _ = proxy_task.await;
+        let _ = backend_task.await;
+    }
 
     #[tokio::test]
     async fn concurrent_http_admission_rejects_before_upstream() {
@@ -224,9 +342,7 @@ mod tests {
         backend_task.abort();
         let _ = proxy_task.await;
         let _ = backend_task.await;
-        for i in 0..3 {
-            sessions.lock().await.remove(&format!("test-{i}"));
-        }
+        sessions.lock().await.retain_generation(u64::MAX);
     }
 }
 

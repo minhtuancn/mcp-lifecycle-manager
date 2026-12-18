@@ -3,7 +3,7 @@
 Experimental Rust HTTP proxy for on-demand MCP backend startup and idle shutdown.
 
 ## Status
-Pre-alpha; not production ready. Current implementation includes process leases, HTTP streaming, transport session tracking and exit polling. Resource isolation is a systemd deployment draft. Session generation invalidation, admission reservation, hung-process detection and real backend integration tests remain open.
+Pre-alpha; not production ready. Current implementation includes process leases, HTTP streaming, transport session tracking and exit polling. Resource isolation is a systemd deployment draft. Session generation invalidation, admission control and request-driven timeout recovery are implemented. Real Lightpanda tests have verified default TTL and idle shutdown; sustained-load and production acceptance remain open.
 
 ## Build
 ```sh
@@ -34,3 +34,19 @@ absence of requests, and does not interpret an idle SSE response body as a
 watchdog failure. Recycling may interrupt other requests to the same backend.
 Use a separate systemd cgroup to bound resources; production session recovery,
 process-tree cleanup and sustained-load protection still require acceptance tests.
+
+
+## Session isolation
+
+The proxy issues independent, randomly generated 128-bit client-facing session
+IDs and translates them to the backend session IDs. This prevents reuse of a
+backend ID after a restart from making an expired client session valid again.
+An unknown or expired client session is rejected with HTTP 404; clients must
+initialize again. The proxy admits at most three tracked sessions and rejects
+duplicate active backend IDs in the same generation. This is session routing,
+not authentication; keep the listener on loopback behind a trusted access layer.
+
+Default lease expiry (300 seconds without session traffic) releases the session,
+then the idle timer (600 seconds) can stop the backend. An isolated real-backend
+test verified both defaults and port cleanup. Concurrent initialization admitted
+three sessions and rejected five excess requests with HTTP 429.
