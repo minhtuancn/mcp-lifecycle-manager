@@ -102,6 +102,24 @@ impl Drop for Lease {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn crash_invalidates_generation() {
+        let engine = Engine::new("/bin/sleep".into(), vec!["60".into()], Duration::ZERO);
+        let lease = engine.acquire().await.unwrap();
+        let old = lease.generation;
+        let mut sessions = crate::session::Sessions::new(3, Duration::from_secs(300));
+        assert!(sessions.insert("old".into(), lease).is_ok());
+        {
+            let mut state = engine.state.lock().await;
+            state.child.as_mut().unwrap().kill().await.unwrap();
+        }
+        let current = engine.generation().await.unwrap();
+        assert_ne!(old, current);
+        sessions.retain_generation(current);
+        assert!(!sessions.touch("old"));
+        let fresh = engine.acquire().await.unwrap();
+        assert_ne!(fresh.generation, old);
+    }
+    #[tokio::test]
     async fn active_lease_prevents_idle_stop() {
         let engine = Engine::new("/bin/sleep".into(), vec!["60".into()], Duration::ZERO);
         let lease = engine.acquire().await.unwrap();
