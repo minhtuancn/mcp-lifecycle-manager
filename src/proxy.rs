@@ -134,3 +134,84 @@ async fn forward(
         .body(Body::from_stream(stream))
         .map_err(|_| StatusCode::BAD_GATEWAY)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Mutex;
+
+    #[tokio::test]
+    async fn concurrent_http_admission_rejects_before_upstream() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let backend = Router::new().route(
+            "/mcp",
+            any({
+                let count = count.clone();
+                move || {
+                    let count = count.clone();
+                    async move {
+                        let id = count.fetch_add(1, Ordering::SeqCst);
+                        sleep(Duration::from_millis(20)).await;
+                        Response::builder()
+                            .header("mcp-session-id", format!("test-{id}"))
+                            .body(Body::from("ok"))
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let backend_task =
+            tokio::spawn(async move { axum::serve(upstream, backend).await.unwrap() });
+        let engine = Engine::new("/bin/sleep".into(), vec!["60".into()], Duration::ZERO);
+        let sessions = Arc::new(Mutex::new(crate::session::Sessions::new(
+            3,
+            Duration::from_secs(300),
+        )));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let app = router(Proxy {
+            engine: engine.clone(),
+            client: client.clone(),
+            upstream: format!("http://{upstream_addr}/mcp"),
+            admission: Arc::new(Mutex::new(())),
+            sessions: sessions.clone(),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let proxy_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let requests = (0..8).map(|_| {
+            let client = client.clone();
+            let endpoint = endpoint.clone();
+            async move {
+                let response = client.post(endpoint).body("{}").send().await.unwrap();
+                let status = response.status();
+                let _ = response.bytes().await.unwrap();
+                status
+            }
+        });
+        let statuses = futures_util::future::join_all(requests).await;
+        assert_eq!(statuses.iter().filter(|&&s| s == StatusCode::OK).count(), 3);
+        assert_eq!(
+            statuses
+                .iter()
+                .filter(|&&s| s == StatusCode::TOO_MANY_REQUESTS)
+                .count(),
+            5
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        assert!(!engine.reap_idle().await.unwrap());
+        proxy_task.abort();
+        backend_task.abort();
+        let _ = proxy_task.await;
+        let _ = backend_task.await;
+        for i in 0..3 {
+            sessions.lock().await.remove(&format!("test-{i}"));
+        }
+    }
+}
