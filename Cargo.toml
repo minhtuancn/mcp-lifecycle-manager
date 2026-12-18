@@ -1,0 +1,14 @@
+[package]
+name = "mcp-lifecycle-manager"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = "0.8.9"
+futures-util = "0.3.34"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "json"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_yaml = "0.9.34"
+tokio = { version = "1.54.2", features = ["full"] }
+tracing = "0.1.45"
+tracing-subscriber = "0.3.24"

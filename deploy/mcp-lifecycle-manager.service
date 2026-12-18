@@ -1,0 +1,20 @@
+[Unit]
+Description=MCP Lifecycle Manager
+After=network.target
+
+[Service]
+Type=simple
+User=dev
+ExecStart=/usr/local/bin/mcp-lifecycle-manager /etc/mcp-lifecycle-manager/config.yaml
+Restart=on-failure
+RestartSec=5s
+CPUQuota=50%
+MemoryMax=384M
+MemorySwapMax=0
+TasksMax=64
+KillMode=control-group
+TimeoutStopSec=75s
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

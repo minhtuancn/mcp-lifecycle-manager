@@ -1,0 +1,112 @@
+use std::{
+    io,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    process::{Child, Command},
+    sync::Mutex,
+};
+
+pub struct Engine {
+    program: String,
+    args: Vec<String>,
+    idle: Duration,
+    state: Mutex<State>,
+}
+struct State {
+    child: Option<Child>,
+    active: usize,
+    generation: u64,
+    last_used: Instant,
+}
+pub struct Lease {
+    engine: Arc<Engine>,
+}
+
+impl Engine {
+    pub fn new(program: String, args: Vec<String>, idle: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            program,
+            args,
+            idle,
+            state: Mutex::new(State {
+                child: None,
+                active: 0,
+                generation: 0,
+                last_used: Instant::now(),
+            }),
+        })
+    }
+    pub async fn acquire(self: &Arc<Self>) -> io::Result<Lease> {
+        let mut s = self.state.lock().await;
+        if let Some(child) = s.child.as_mut() {
+            if child.try_wait()?.is_some() {
+                s.child = None;
+            }
+        }
+        if s.child.is_none() {
+            s.generation += 1;
+            s.child = Some(
+                Command::new(&self.program)
+                    .args(&self.args)
+                    .kill_on_drop(true)
+                    .spawn()?,
+            );
+        }
+        s.active += 1;
+        Ok(Lease {
+            engine: self.clone(),
+        })
+    }
+    pub async fn generation(&self) -> io::Result<u64> {
+        let mut s = self.state.lock().await;
+        if let Some(child) = s.child.as_mut() {
+            if let Some(status) = child.try_wait()? {
+                tracing::warn!(%status, "backend exited");
+                s.child = None;
+                s.generation += 1;
+            }
+        }
+        Ok(s.generation)
+    }
+    pub async fn reap_idle(&self) -> io::Result<bool> {
+        let mut s = self.state.lock().await;
+        if s.active != 0 || s.last_used.elapsed() < self.idle {
+            return Ok(false);
+        }
+        if let Some(child) = s.child.as_mut() {
+            if child.try_wait()?.is_none() {
+                child.kill().await?;
+            }
+            s.child = None;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let engine = self.engine.clone();
+        tokio::spawn(async move {
+            let mut s = engine.state.lock().await;
+            s.active -= 1;
+            s.last_used = Instant::now();
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn active_lease_prevents_idle_stop() {
+        let engine = Engine::new("/bin/sleep".into(), vec!["60".into()], Duration::ZERO);
+        let lease = engine.acquire().await.unwrap();
+        assert!(!engine.reap_idle().await.unwrap());
+        drop(lease);
+        tokio::task::yield_now().await;
+        assert!(engine.reap_idle().await.unwrap());
+        assert!(!engine.reap_idle().await.unwrap());
+    }
+}
