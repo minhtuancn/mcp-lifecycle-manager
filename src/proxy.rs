@@ -15,6 +15,7 @@ pub struct Proxy {
     pub engine: Arc<Engine>,
     pub client: reqwest::Client,
     pub upstream: String,
+    pub inflight: Arc<tokio::sync::Semaphore>,
     pub admission: Arc<tokio::sync::Mutex<()>>,
     pub sessions: Arc<tokio::sync::Mutex<crate::session::Sessions>>,
 }
@@ -27,6 +28,11 @@ async fn forward(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, StatusCode> {
+    let permit = s
+        .inflight
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     let session_id = headers
         .get("mcp-session-id")
         .map(|v| v.to_str().map(str::to_owned))
@@ -156,14 +162,15 @@ async fn forward(
         builder = builder.header("mcp-session-id", id);
     }
     // Hold the lease until the downstream body is consumed or dropped.
-    let stream = futures_util::stream::unfold(Some((response, lease)), |state| async move {
-        let (mut response, lease) = state?;
-        match response.chunk().await {
-            Ok(Some(bytes)) => Some((Ok(bytes), Some((response, lease)))),
-            Ok(None) => None,
-            Err(e) => Some((Err(e), None)),
-        }
-    });
+    let stream =
+        futures_util::stream::unfold(Some((response, lease, permit)), |state| async move {
+            let (mut response, lease, permit) = state?;
+            match response.chunk().await {
+                Ok(Some(bytes)) => Some((Ok(bytes), Some((response, lease, permit)))),
+                Ok(None) => None,
+                Err(e) => Some((Err(e), None)),
+            }
+        });
     builder
         .body(Body::from_stream(stream))
         .map_err(|_| StatusCode::BAD_GATEWAY)
@@ -180,6 +187,70 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Mutex;
+
+    #[tokio::test]
+    async fn inflight_limit_holds_until_stream_disconnect() {
+        let backend = Router::new().route(
+            "/mcp",
+            any(|| async {
+                Body::from_stream(
+                    futures_util::stream::once(async {
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"ready"))
+                    })
+                    .chain(futures_util::stream::pending()),
+                )
+            }),
+        );
+        use futures_util::StreamExt;
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = upstream.local_addr().unwrap();
+        let backend_task =
+            tokio::spawn(async move { axum::serve(upstream, backend).await.unwrap() });
+        let engine = Engine::new("/bin/sleep".into(), vec!["60".into()], Duration::ZERO);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let inflight = Arc::new(tokio::sync::Semaphore::new(1));
+        let app = router(Proxy {
+            engine,
+            client: client.clone(),
+            upstream: format!("http://{addr}/mcp"),
+            inflight: inflight.clone(),
+            admission: Arc::new(Mutex::new(())),
+            sessions: Arc::new(Mutex::new(crate::session::Sessions::new(
+                3,
+                Duration::from_secs(300),
+            ))),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let proxy_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut first = client.post(&endpoint).send().await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        assert!(first.chunk().await.unwrap().is_some());
+        assert_eq!(inflight.available_permits(), 0);
+        assert_eq!(
+            client.post(&endpoint).send().await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while inflight.available_permits() == 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let next = client.post(&endpoint).send().await.unwrap();
+        assert_eq!(next.status(), StatusCode::OK);
+        drop(next);
+        proxy_task.abort();
+        backend_task.abort();
+        let _ = proxy_task.await;
+        let _ = backend_task.await;
+    }
 
     #[tokio::test]
     async fn reused_backend_id_never_revives_old_client_session() {
@@ -211,6 +282,7 @@ mod tests {
             engine: engine.clone(),
             client: client.clone(),
             upstream: format!("http://{upstream_addr}/mcp"),
+            inflight: Arc::new(tokio::sync::Semaphore::new(8)),
             admission: Arc::new(Mutex::new(())),
             sessions: Arc::new(Mutex::new(crate::session::Sessions::new(
                 3,
@@ -311,6 +383,7 @@ mod tests {
             engine: engine.clone(),
             client: client.clone(),
             upstream: format!("http://{upstream_addr}/mcp"),
+            inflight: Arc::new(tokio::sync::Semaphore::new(8)),
             admission: Arc::new(Mutex::new(())),
             sessions: sessions.clone(),
         });
@@ -374,6 +447,7 @@ mod watchdog_tests {
             engine: engine.clone(),
             client,
             upstream: format!("http://{upstream_addr}/mcp"),
+            inflight: Arc::new(tokio::sync::Semaphore::new(8)),
             admission: Arc::new(tokio::sync::Mutex::new(())),
             sessions: Arc::new(tokio::sync::Mutex::new(crate::session::Sessions::new(
                 3,

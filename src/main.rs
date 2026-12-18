@@ -29,6 +29,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         client,
         upstream: c.upstream,
         sessions: sessions.clone(),
+        inflight: std::sync::Arc::new(tokio::sync::Semaphore::new(c.max_inflight)),
         admission: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     });
     let sweep = tokio::spawn(async move {

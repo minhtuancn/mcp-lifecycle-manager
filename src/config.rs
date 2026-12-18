@@ -13,11 +13,16 @@ pub struct Config {
     pub request_timeout_secs: u64,
     #[serde(default = "default_session_ttl")]
     pub session_ttl_secs: u64,
+    #[serde(default = "default_max_inflight")]
+    pub max_inflight: usize,
     pub listen: SocketAddr,
     pub upstream: String,
 }
 fn default_request_timeout() -> u64 {
     60
+}
+fn default_max_inflight() -> usize {
+    8
 }
 fn default_session_ttl() -> u64 {
     300
@@ -31,6 +36,7 @@ impl Config {
             || c.sweep_interval_secs == 0
             || c.request_timeout_secs == 0
             || c.request_timeout_secs > 3600
+            || !(1..=256).contains(&c.max_inflight)
             || c.session_ttl_secs == 0
             || c.session_ttl_secs > 86400
             || !c.listen.ip().is_loopback()

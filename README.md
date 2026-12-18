@@ -50,3 +50,7 @@ Default lease expiry (300 seconds without session traffic) releases the session,
 then the idle timer (600 seconds) can stop the backend. An isolated real-backend
 test verified both defaults and port cleanup. Concurrent initialization admitted
 three sessions and rejected five excess requests with HTTP 429.
+
+## Request overload protection
+
+The max_inflight YAML setting defaults to 8 (range 1–256). Excess requests receive HTTP 429 without waiting for a permit. A permit remains held until the response stream ends or is dropped. This limits handler concurrency, not incoming connections or pre-handler request-body buffering.
