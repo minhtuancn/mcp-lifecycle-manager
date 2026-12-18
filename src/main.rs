@@ -18,24 +18,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(c.request_timeout_secs))
         .build()?;
     let sessions = std::sync::Arc::new(tokio::sync::Mutex::new(session::Sessions::new(
         3,
-        Duration::from_secs(300),
+        Duration::from_secs(c.session_ttl_secs),
     )));
     let app = proxy::router(proxy::Proxy {
         engine: engine.clone(),
         client,
         upstream: c.upstream,
         sessions: sessions.clone(),
+        inflight: std::sync::Arc::new(tokio::sync::Semaphore::new(c.max_inflight)),
+        admission: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     });
     let sweep = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(c.sweep_interval_secs));
         loop {
             tick.tick().await;
             match engine.generation().await {
-                Ok(_) => {}
+                Ok(generation) => sessions.lock().await.retain_generation(generation),
                 Err(e) => tracing::error!(error = %e, "backend watchdog failed"),
             }
             sessions.lock().await.expire();

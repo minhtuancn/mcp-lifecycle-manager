@@ -5,3 +5,6 @@ idle_timeout_secs: 600
 sweep_interval_secs: 5
 listen: "127.0.0.1:8936"
 upstream: "http://127.0.0.1:8935/mcp"
+request_timeout_secs: 60
+session_ttl_secs: 300
+max_inflight: 8

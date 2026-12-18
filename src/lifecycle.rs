@@ -18,9 +18,11 @@ struct State {
     child: Option<Child>,
     active: usize,
     generation: u64,
+    consecutive_timeouts: u32,
     last_used: Instant,
 }
 pub struct Lease {
+    pub generation: u64,
     engine: Arc<Engine>,
 }
 
@@ -34,19 +36,21 @@ impl Engine {
                 child: None,
                 active: 0,
                 generation: 0,
+                consecutive_timeouts: 0,
                 last_used: Instant::now(),
             }),
         })
     }
     pub async fn acquire(self: &Arc<Self>) -> io::Result<Lease> {
         let mut s = self.state.lock().await;
-        if let Some(child) = s.child.as_mut() {
-            if child.try_wait()?.is_some() {
-                s.child = None;
-            }
+        if let Some(child) = s.child.as_mut()
+            && child.try_wait()?.is_some()
+        {
+            s.child = None;
         }
         if s.child.is_none() {
             s.generation += 1;
+            s.consecutive_timeouts = 0;
             s.child = Some(
                 Command::new(&self.program)
                     .args(&self.args)
@@ -57,18 +61,56 @@ impl Engine {
         s.active += 1;
         Ok(Lease {
             engine: self.clone(),
+            generation: s.generation,
         })
     }
     pub async fn generation(&self) -> io::Result<u64> {
         let mut s = self.state.lock().await;
-        if let Some(child) = s.child.as_mut() {
-            if let Some(status) = child.try_wait()? {
-                tracing::warn!(%status, "backend exited");
-                s.child = None;
-                s.generation += 1;
-            }
+        if let Some(child) = s.child.as_mut()
+            && let Some(status) = child.try_wait()?
+        {
+            tracing::warn!(%status, "backend exited");
+            s.child = None;
+            s.generation += 1;
         }
         Ok(s.generation)
+    }
+    // An old request cannot stop a replacement backend.
+    pub async fn record_timeout(&self, generation: u64) -> io::Result<bool> {
+        let mut s = self.state.lock().await;
+        if generation != s.generation || s.child.is_none() {
+            return Ok(false);
+        }
+        s.consecutive_timeouts = s.consecutive_timeouts.saturating_add(1);
+        if s.consecutive_timeouts < 2 {
+            return Ok(false);
+        }
+        if let Some(child) = s.child.as_mut()
+            && child.try_wait()?.is_none()
+        {
+            child.kill().await?;
+        }
+        s.child = None;
+        s.generation += 1;
+        s.consecutive_timeouts = 0;
+        tracing::warn!(
+            generation,
+            "backend stopped after consecutive response timeouts"
+        );
+        Ok(true)
+    }
+    pub async fn record_response(&self, generation: u64) {
+        let mut s = self.state.lock().await;
+        if generation == s.generation {
+            s.consecutive_timeouts = 0;
+        }
+    }
+    #[cfg(test)]
+    pub(crate) async fn kill_child_for_test(&self) {
+        let mut s = self.state.lock().await;
+        if let Some(child) = s.child.as_mut() {
+            child.kill().await.unwrap();
+        }
     }
     pub async fn reap_idle(&self) -> io::Result<bool> {
         let mut s = self.state.lock().await;
@@ -87,12 +129,24 @@ impl Engine {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        let engine = self.engine.clone();
-        tokio::spawn(async move {
-            let mut s = engine.state.lock().await;
+        // Release synchronously when possible so idle accounting is immediate.
+        if let Ok(mut s) = self.engine.state.try_lock() {
             s.active -= 1;
             s.last_used = Instant::now();
-        });
+            return;
+        }
+        let engine = self.engine.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(async move {
+                    let mut s = engine.state.lock().await;
+                    s.active -= 1;
+                    s.last_used = Instant::now();
+                });
+            }
+            // Never panic in Drop; the process is shutting down.
+            Err(_) => tracing::warn!("lease dropped outside the runtime; release skipped"),
+        }
     }
 }
 
@@ -100,13 +154,76 @@ impl Drop for Lease {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn watchdog_requires_two_timeouts_and_rejects_stale_generation() {
+        let engine = Engine::new("/bin/sleep".into(), vec!["60".into()], Duration::ZERO);
+        let lease = engine.acquire().await.unwrap();
+        let generation = lease.generation;
+        assert!(!engine.record_timeout(generation).await.unwrap());
+        engine.record_response(generation).await;
+        assert!(!engine.record_timeout(generation).await.unwrap());
+        assert!(engine.record_timeout(generation).await.unwrap());
+        let fresh = engine.acquire().await.unwrap();
+        assert_ne!(generation, fresh.generation);
+        assert!(!engine.record_timeout(generation).await.unwrap());
+        assert!(!engine.record_timeout(fresh.generation).await.unwrap());
+    }
+    #[tokio::test]
+    async fn crash_invalidates_generation() {
+        let engine = Engine::new("/bin/sleep".into(), vec!["60".into()], Duration::ZERO);
+        let lease = engine.acquire().await.unwrap();
+        let old = lease.generation;
+        let mut sessions = crate::session::Sessions::new(3, Duration::from_secs(300));
+        assert!(
+            sessions
+                .insert("old".into(), "backend-old".into(), lease)
+                .is_ok()
+        );
+        {
+            let mut state = engine.state.lock().await;
+            state.child.as_mut().unwrap().kill().await.unwrap();
+        }
+        let current = engine.generation().await.unwrap();
+        assert_ne!(old, current);
+        sessions.retain_generation(current);
+        assert!(sessions.touch("old").is_none());
+        let fresh = engine.acquire().await.unwrap();
+        assert_ne!(fresh.generation, old);
+    }
+    #[tokio::test]
     async fn active_lease_prevents_idle_stop() {
         let engine = Engine::new("/bin/sleep".into(), vec!["60".into()], Duration::ZERO);
         let lease = engine.acquire().await.unwrap();
         assert!(!engine.reap_idle().await.unwrap());
         drop(lease);
-        tokio::task::yield_now().await;
         assert!(engine.reap_idle().await.unwrap());
         assert!(!engine.reap_idle().await.unwrap());
+    }
+    #[test]
+    fn lease_dropped_after_runtime_shutdown_does_not_panic() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (engine, lease) = rt.block_on(async {
+            let engine = Engine::new("/bin/sleep".into(), vec!["60".into()], Duration::ZERO);
+            let lease = engine.acquire().await.unwrap();
+            (engine, lease)
+        });
+        drop(rt);
+        drop(lease);
+        assert_eq!(engine.state.try_lock().unwrap().active, 0);
+    }
+    #[tokio::test]
+    async fn lease_drop_releases_while_state_is_locked() {
+        let engine = Engine::new("/bin/sleep".into(), vec!["60".into()], Duration::ZERO);
+        let lease = engine.acquire().await.unwrap();
+        {
+            let _held = engine.state.lock().await;
+            drop(lease);
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while engine.state.lock().await.active != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 }
