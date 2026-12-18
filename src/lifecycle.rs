@@ -105,6 +105,13 @@ impl Engine {
             s.consecutive_timeouts = 0;
         }
     }
+    #[cfg(test)]
+    pub(crate) async fn kill_child_for_test(&self) {
+        let mut s = self.state.lock().await;
+        if let Some(child) = s.child.as_mut() {
+            child.kill().await.unwrap();
+        }
+    }
     pub async fn reap_idle(&self) -> io::Result<bool> {
         let mut s = self.state.lock().await;
         if s.active != 0 || s.last_used.elapsed() < self.idle {
@@ -122,12 +129,24 @@ impl Engine {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        let engine = self.engine.clone();
-        tokio::spawn(async move {
-            let mut s = engine.state.lock().await;
+        // Release synchronously when possible so idle accounting is immediate.
+        if let Ok(mut s) = self.engine.state.try_lock() {
             s.active -= 1;
             s.last_used = Instant::now();
-        });
+            return;
+        }
+        let engine = self.engine.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(async move {
+                    let mut s = engine.state.lock().await;
+                    s.active -= 1;
+                    s.last_used = Instant::now();
+                });
+            }
+            // Never panic in Drop; the process is shutting down.
+            Err(_) => tracing::warn!("lease dropped outside the runtime; release skipped"),
+        }
     }
 }
 
@@ -176,8 +195,35 @@ mod tests {
         let lease = engine.acquire().await.unwrap();
         assert!(!engine.reap_idle().await.unwrap());
         drop(lease);
-        tokio::task::yield_now().await;
         assert!(engine.reap_idle().await.unwrap());
         assert!(!engine.reap_idle().await.unwrap());
+    }
+    #[test]
+    fn lease_dropped_after_runtime_shutdown_does_not_panic() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (engine, lease) = rt.block_on(async {
+            let engine = Engine::new("/bin/sleep".into(), vec!["60".into()], Duration::ZERO);
+            let lease = engine.acquire().await.unwrap();
+            (engine, lease)
+        });
+        drop(rt);
+        drop(lease);
+        assert_eq!(engine.state.try_lock().unwrap().active, 0);
+    }
+    #[tokio::test]
+    async fn lease_drop_releases_while_state_is_locked() {
+        let engine = Engine::new("/bin/sleep".into(), vec!["60".into()], Duration::ZERO);
+        let lease = engine.acquire().await.unwrap();
+        {
+            let _held = engine.state.lock().await;
+            drop(lease);
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while engine.state.lock().await.active != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 }

@@ -420,6 +420,101 @@ mod tests {
 }
 
 #[cfg(test)]
+mod crash_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[tokio::test]
+    async fn backend_crash_rejects_old_session_without_upstream_call() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let backend = Router::new().route(
+            "/mcp",
+            any({
+                let calls = calls.clone();
+                move || {
+                    let calls = calls.clone();
+                    async move {
+                        let id = calls.fetch_add(1, Ordering::SeqCst);
+                        Response::builder()
+                            .header("mcp-session-id", format!("backend-{id}"))
+                            .body(Body::from("ok"))
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let backend_task =
+            tokio::spawn(async move { axum::serve(upstream, backend).await.unwrap() });
+        let engine = Engine::new("/bin/sleep".into(), vec!["60".into()], Duration::ZERO);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let app = router(Proxy {
+            engine: engine.clone(),
+            client: client.clone(),
+            upstream: format!("http://{upstream_addr}/mcp"),
+            inflight: Arc::new(tokio::sync::Semaphore::new(8)),
+            admission: Arc::new(tokio::sync::Mutex::new(())),
+            sessions: Arc::new(tokio::sync::Mutex::new(crate::session::Sessions::new(
+                1,
+                Duration::from_secs(300),
+            ))),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let proxy_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let first = client.post(&endpoint).body("{}").send().await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let old = first.headers()["mcp-session-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let _ = first.bytes().await.unwrap();
+        let generation = engine.generation().await.unwrap();
+
+        engine.kill_child_for_test().await;
+        let stale = client
+            .post(&endpoint)
+            .header("mcp-session-id", &old)
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::NOT_FOUND);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_ne!(engine.generation().await.unwrap(), generation);
+
+        // The crashed session no longer occupies the only admission slot.
+        let fresh = client.post(&endpoint).body("{}").send().await.unwrap();
+        assert_eq!(fresh.status(), StatusCode::OK);
+        let new = fresh.headers()["mcp-session-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let _ = fresh.bytes().await.unwrap();
+        assert_ne!(new, old);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let retry_old = client
+            .post(&endpoint)
+            .header("mcp-session-id", &old)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(retry_old.status(), StatusCode::NOT_FOUND);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        proxy_task.abort();
+        backend_task.abort();
+        let _ = proxy_task.await;
+        let _ = backend_task.await;
+    }
+}
+
+#[cfg(test)]
 mod watchdog_tests {
     use super::*;
     #[tokio::test]
