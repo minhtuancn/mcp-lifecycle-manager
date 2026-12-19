@@ -15,6 +15,8 @@ pub struct Proxy {
     pub engine: Arc<Engine>,
     pub client: reqwest::Client,
     pub upstream: String,
+    pub startup_timeout: Duration,
+    pub resource_guard: Option<Arc<crate::resource_guard::ResourceGuard>>,
     pub inflight: Arc<tokio::sync::Semaphore>,
     pub admission: Arc<tokio::sync::Mutex<()>>,
     pub sessions: Arc<tokio::sync::Mutex<crate::session::Sessions>>,
@@ -28,6 +30,18 @@ async fn forward(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, StatusCode> {
+    if method != Method::DELETE
+        && let Some(guard) = &s.resource_guard
+    {
+        match guard.overloaded() {
+            Ok(false) => {}
+            Ok(true) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+            Err(error) => {
+                tracing::warn!(%error, "resource guard read failed");
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+    }
     let permit = s
         .inflight
         .clone()
@@ -74,7 +88,7 @@ async fn forward(
     }
     let url = reqwest::Url::parse(&s.upstream).map_err(|_| StatusCode::BAD_GATEWAY)?;
     let port = url.port_or_known_default().ok_or(StatusCode::BAD_GATEWAY)?;
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + s.startup_timeout;
     loop {
         if tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
@@ -217,6 +231,8 @@ mod tests {
             engine,
             client: client.clone(),
             upstream: format!("http://{addr}/mcp"),
+            startup_timeout: Duration::from_secs(15),
+            resource_guard: None,
             inflight: inflight.clone(),
             admission: Arc::new(Mutex::new(())),
             sessions: Arc::new(Mutex::new(crate::session::Sessions::new(
@@ -282,6 +298,8 @@ mod tests {
             engine: engine.clone(),
             client: client.clone(),
             upstream: format!("http://{upstream_addr}/mcp"),
+            startup_timeout: Duration::from_secs(15),
+            resource_guard: None,
             inflight: Arc::new(tokio::sync::Semaphore::new(8)),
             admission: Arc::new(Mutex::new(())),
             sessions: Arc::new(Mutex::new(crate::session::Sessions::new(
@@ -383,6 +401,8 @@ mod tests {
             engine: engine.clone(),
             client: client.clone(),
             upstream: format!("http://{upstream_addr}/mcp"),
+            startup_timeout: Duration::from_secs(15),
+            resource_guard: None,
             inflight: Arc::new(tokio::sync::Semaphore::new(8)),
             admission: Arc::new(Mutex::new(())),
             sessions: sessions.clone(),
@@ -456,6 +476,8 @@ mod crash_tests {
             engine: engine.clone(),
             client: client.clone(),
             upstream: format!("http://{upstream_addr}/mcp"),
+            startup_timeout: Duration::from_secs(15),
+            resource_guard: None,
             inflight: Arc::new(tokio::sync::Semaphore::new(8)),
             admission: Arc::new(tokio::sync::Mutex::new(())),
             sessions: Arc::new(tokio::sync::Mutex::new(crate::session::Sessions::new(
@@ -542,6 +564,8 @@ mod watchdog_tests {
             engine: engine.clone(),
             client,
             upstream: format!("http://{upstream_addr}/mcp"),
+            startup_timeout: Duration::from_secs(15),
+            resource_guard: None,
             inflight: Arc::new(tokio::sync::Semaphore::new(8)),
             admission: Arc::new(tokio::sync::Mutex::new(())),
             sessions: Arc::new(tokio::sync::Mutex::new(crate::session::Sessions::new(

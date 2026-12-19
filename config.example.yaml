@@ -8,3 +8,9 @@ upstream: "http://127.0.0.1:8935/mcp"
 request_timeout_secs: 60
 session_ttl_secs: 300
 max_inflight: 8
+# Optional: enable only in a dedicated cgroup v2 service.
+# memory_admission_limit_mib: 320
+# Seconds to wait for the backend port after start (1-600).
+startup_timeout_secs: 15
+# Seconds between SIGTERM and SIGKILL when stopping the backend group (1-60).
+stop_grace_secs: 5
