@@ -21,6 +21,14 @@ struct Backend {
     child: Child,
     pgid: i32,
 }
+impl Drop for Backend {
+    fn drop(&mut self) {
+        // Covers a stop that is cancelled mid-grace (for example the sweep
+        // task aborted at shutdown): kill_on_drop alone would reach only the
+        // leader. After a completed stop the group is already empty.
+        signal_group(self.pgid, libc::SIGKILL);
+    }
+}
 struct State {
     child: Option<Backend>,
     active: usize,
@@ -267,6 +275,59 @@ mod tests {
         drop(rt);
         drop(lease);
         assert_eq!(engine.state.try_lock().unwrap().active, 0);
+    }
+    #[tokio::test]
+    async fn cancelled_idle_stop_still_kills_the_group() {
+        let dir = std::env::temp_dir().join(format!("lcm-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("helper.pid");
+        // Leader and helper both ignore SIGTERM, so the stop waits in grace.
+        let script = format!(
+            "trap '' TERM; /bin/sleep 60 & echo $! > {}; wait",
+            pidfile.display()
+        );
+        let engine = Engine::with_stop_grace(
+            "/bin/sh".into(),
+            vec!["-c".into(), script],
+            Duration::ZERO,
+            Duration::from_secs(30),
+        );
+        drop(engine.acquire().await.unwrap());
+        let helper = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(pid) = std::fs::read_to_string(&pidfile)
+                    && let Ok(pid) = pid.trim().parse::<i32>()
+                {
+                    return pid;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let reaper = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.reap_idle().await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !reaper.is_finished(),
+            "stop should still be in its grace period"
+        );
+        reaper.abort();
+        let _ = reaper.await;
+        let gone = || {
+            std::fs::read_to_string(format!("/proc/{helper}/stat")).map_or(true, |stat| {
+                stat.rsplit_once(')')
+                    .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !gone() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(gone(), "helper survived a cancelled stop");
     }
     #[tokio::test]
     async fn lease_drop_releases_while_state_is_locked() {
