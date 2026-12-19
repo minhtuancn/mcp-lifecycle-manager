@@ -54,6 +54,10 @@ pub struct Options {
     pub idle_timeout_secs: u64,
     pub session_ttl_secs: u64,
     pub request_timeout_secs: u64,
+    pub memory_admission_limit_mib: Option<u64>,
+    /// Run the manager as a transient `systemd-run --user` unit with these
+    /// properties instead of as a direct child process.
+    pub systemd_properties: Option<Vec<String>>,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -64,12 +68,19 @@ impl Default for Options {
             idle_timeout_secs: 600,
             session_ttl_secs: 300,
             request_timeout_secs: 10,
+            memory_admission_limit_mib: None,
+            systemd_properties: None,
         }
     }
 }
 
+pub enum Launcher {
+    Direct(Child),
+    SystemdUser(String),
+}
+
 pub struct Harness {
-    pub manager: Child,
+    pub manager: Launcher,
     pub dir: PathBuf,
     pub backend_port: u16,
     pub endpoint: String,
@@ -114,14 +125,34 @@ impl Harness {
                  listen: \"127.0.0.1:{proxy_port}\"\nupstream: \"http://127.0.0.1:{backend_port}/mcp\"\n\
                  request_timeout_secs: {}\nsession_ttl_secs: {}\nstartup_timeout_secs: 10\nstop_grace_secs: 2\n",
                 options.idle_timeout_secs, options.request_timeout_secs, options.session_ttl_secs
-            ),
+            ) + &options
+                .memory_admission_limit_mib
+                .map(|mib| format!("memory_admission_limit_mib: {mib}\n"))
+                .unwrap_or_default(),
         )
         .unwrap();
-        let manager = Command::new(env!("CARGO_BIN_EXE_mcp-lifecycle-manager"))
-            .arg(&config)
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
+        let binary = env!("CARGO_BIN_EXE_mcp-lifecycle-manager");
+        let manager = match options.systemd_properties {
+            None => Launcher::Direct(
+                Command::new(binary)
+                    .arg(&config)
+                    .stdout(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            ),
+            Some(properties) => {
+                let unit = format!("lcm-it-{}-{proxy_port}.service", std::process::id());
+                let mut command = Command::new("systemd-run");
+                command.args(["--user", "--quiet", "--collect"]);
+                command.arg(format!("--unit={unit}"));
+                for property in properties {
+                    command.arg(format!("--property={property}"));
+                }
+                let status = command.arg(binary).arg(&config).status().unwrap();
+                assert!(status.success(), "systemd-run failed: {status:?}");
+                Launcher::SystemdUser(unit)
+            }
+        };
         assert!(
             until(Duration::from_secs(10), || listening(proxy_port)).await,
             "manager did not listen"
@@ -209,19 +240,39 @@ impl Harness {
         (field("pid").unwrap(), field("helper"))
     }
 
-    pub fn terminate(&mut self) -> std::process::ExitStatus {
-        let pid = i32::try_from(self.manager.id()).unwrap();
-        // SAFETY: plain kill(2) on our own child process.
-        unsafe {
-            libc::kill(pid, libc::SIGTERM);
+    /// SIGTERM the manager and wait for it; true if it exited cleanly.
+    pub fn terminate(&mut self) -> bool {
+        match &mut self.manager {
+            Launcher::Direct(child) => {
+                let pid = i32::try_from(child.id()).unwrap();
+                // SAFETY: plain kill(2) on our own child process.
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+                child.wait().unwrap().success()
+            }
+            Launcher::SystemdUser(unit) => Command::new("systemctl")
+                .args(["--user", "stop", unit.as_str()])
+                .status()
+                .unwrap()
+                .success(),
         }
-        self.manager.wait().unwrap()
+    }
+
+    fn running(&mut self) -> bool {
+        match &mut self.manager {
+            Launcher::Direct(child) => child.try_wait().ok().flatten().is_none(),
+            Launcher::SystemdUser(unit) => Command::new("systemctl")
+                .args(["--user", "is-active", "--quiet", unit.as_str()])
+                .status()
+                .is_ok_and(|s| s.success()),
+        }
     }
 }
 
 impl Drop for Harness {
     fn drop(&mut self) {
-        if self.manager.try_wait().ok().flatten().is_none() {
+        if self.running() {
             self.terminate();
         }
         let _ = std::fs::remove_dir_all(&self.dir);

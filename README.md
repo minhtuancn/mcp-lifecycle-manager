@@ -3,7 +3,7 @@
 Experimental Rust HTTP proxy for on-demand MCP backend startup and idle shutdown.
 
 ## Status
-Pre-alpha; not production ready. Current implementation includes process leases, HTTP streaming, transport session tracking and exit polling. Resource isolation is a systemd deployment draft. Session generation invalidation, admission control and request-driven timeout recovery are implemented. Real Lightpanda tests have verified default TTL and idle shutdown; sustained-load and production acceptance remain open.
+Pre-alpha; not production ready. Current implementation includes process leases, HTTP streaming, transport session tracking and exit polling. Resource isolation uses a systemd user service template; an opt-in test checks its limits under a real user manager. Session generation invalidation, admission control and request-driven timeout recovery are implemented. Real Lightpanda tests have verified default TTL and idle shutdown; sustained-load and production acceptance remain open.
 
 ## Build
 ```sh
@@ -26,12 +26,17 @@ LCM_LIGHTPANDA=/path/to/lightpanda cargo test --test real_backend -- --ignored
 
 The example configuration uses a placeholder process, not a working MCP backend. Bind only to loopback. Do not expose this unauthenticated proxy to the internet.
 
+## Deployment and monitoring
+Run it as a systemd user service with `deploy/install-user.sh` and the
+template `deploy/systemd/user/mcp-lifecycle-manager@.service`. `GET /healthz`
+and `GET /metrics` (Prometheus text) are served on the proxy listener. See
+[docs/deployment.md](docs/deployment.md).
+
 ## Roadmap
-- Session generation and admission control
-- Backend readiness and watchdog
-- User systemd isolation and process cleanup
-- Real MCP integration tests
-- Metrics and documentation
+- Done: session generation and admission control, request-driven watchdog,
+  process-group cleanup, real MCP integration tests, user systemd service,
+  metrics and deployment documentation
+- Open: proactive liveness probe while idle, sustained-load acceptance test
 
 ## Watchdog behavior (experimental)
 

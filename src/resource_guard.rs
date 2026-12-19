@@ -35,6 +35,10 @@ impl ResourceGuard {
         parse_cpu_usage(&data)
     }
 
+    pub fn limit(&self) -> u64 {
+        self.limit
+    }
+
     pub fn overloaded(&self) -> io::Result<bool> {
         Ok(self.current()? >= self.limit)
     }
